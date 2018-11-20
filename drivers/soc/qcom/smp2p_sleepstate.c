@@ -15,10 +15,10 @@
 
 #define PROC_AWAKE_ID 12 /* 12th bit */
 #define AWAKE_BIT BIT(PROC_AWAKE_ID)
+struct qcom_smem_state *smem_state;
 static struct wakeup_source *notify_ws;
 
 struct smp2p_state {
-	struct qcom_smem_state *state;
 	struct notifier_block nb;
 };
 
@@ -34,16 +34,13 @@ struct smp2p_state {
 static int sleepstate_pm_notifier(struct notifier_block *nb,
 				  unsigned long event, void *unused)
 {
-	struct smp2p_state *smp2p_info = container_of(nb, struct smp2p_state, nb);
 
 	switch (event) {
 	case PM_SUSPEND_PREPARE:
-		qcom_smem_state_update_bits(smp2p_info->state, AWAKE_BIT, 0);
 		usleep_range(10000, 10500); /* Tuned based on SMP2P latencies */
 		break;
 
 	case PM_POST_SUSPEND:
-		qcom_smem_state_update_bits(smp2p_info->state, AWAKE_BIT, AWAKE_BIT);
 		break;
 	}
 
@@ -63,15 +60,17 @@ static int smp2p_sleepstate_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->of_node;
 	struct smp2p_state *smp2p_info;
+	struct qcom_smem_state *state;
 
 	smp2p_info = devm_kzalloc(dev, sizeof(*smp2p_info), GFP_KERNEL);
 	if (!smp2p_info)
-		return PTR_ERR(smp2p_info);
+		return -ENOMEM;
 
-	smp2p_info->state = qcom_smem_state_get(&pdev->dev, NULL, &ret);
-	if (IS_ERR(smp2p_info->state))
-		return PTR_ERR(smp2p_info->state);
-	qcom_smem_state_update_bits(smp2p_info->state, AWAKE_BIT, AWAKE_BIT);
+	state = qcom_smem_state_get(&pdev->dev, NULL, &ret);
+	if (IS_ERR(state))
+		return PTR_ERR(state);
+	smem_state = state;
+	qcom_smem_state_update_bits(smem_state, AWAKE_BIT, AWAKE_BIT);
 
 	smp2p_info->nb.notifier_call = sleepstate_pm_notifier;
 	smp2p_info->nb.priority = INT_MAX;
@@ -109,6 +108,7 @@ err:
 	__pm_relax(notify_ws);
 err_ws:
 	unregister_pm_notifier(&smp2p_info->nb);
+	smem_state = NULL;
 	return ret;
 }
 

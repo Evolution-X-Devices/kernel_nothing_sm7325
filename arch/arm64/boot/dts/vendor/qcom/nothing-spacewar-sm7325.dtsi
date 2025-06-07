@@ -5,7 +5,6 @@
 #include "yupik-abra-common-overlay.dtsi"
 #include "nothing-spacewar-pinctrl.dtsi"
 #include "nothing-spacewar-audio-overlay.dtsi"
-#include "display/nothing-sm7325-sde-display.dtsi"
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/iio/qcom,spmi-adc7-pm7325.h>

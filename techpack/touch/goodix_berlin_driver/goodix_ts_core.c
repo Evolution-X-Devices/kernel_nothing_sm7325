@@ -898,8 +898,21 @@ static void goodix_ts_sysfs_exit(struct goodix_ts_core *core_data)
 
 static void goodix_ts_wq_exit(struct goodix_ts_core *core_data)
 {
-	destroy_workqueue(core_data->gesture_wq);
-	destroy_workqueue(core_data->event_wq);
+	/* stop the notifier first so it cannot queue onto a dead workqueue */
+	power_supply_unreg_notifier(&core_data->charger_notifier);
+
+	if (core_data->gesture_wq) {
+		destroy_workqueue(core_data->gesture_wq);
+		core_data->gesture_wq = NULL;
+	}
+	if (core_data->event_wq) {
+		destroy_workqueue(core_data->event_wq);
+		core_data->event_wq = NULL;
+	}
+	if (core_data->game_wq) {
+		destroy_workqueue(core_data->game_wq);
+		core_data->game_wq = NULL;
+	}
 }
 
 /* prosfs create */
@@ -2073,6 +2086,24 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
 	return 0;
 }
 
+static int goodix_get_charging_status(void)
+{
+	struct power_supply *usb_psy;
+	union power_supply_propval val;
+	int rc = 0;
+
+	usb_psy = power_supply_get_by_name("usb");
+	if (usb_psy) {
+		rc = power_supply_get_property(usb_psy, POWER_SUPPLY_PROP_ONLINE, &val);
+		power_supply_put(usb_psy);
+		if (!rc)
+			return val.intval;
+	}
+
+	ts_err("Couldn't get usb online status, rc=%d\n", rc);
+	return 0;
+}
+
 static void charger_power_supply_work(struct work_struct *work)
 {
 	struct goodix_ts_core *core_data = container_of(work,
@@ -2085,7 +2116,7 @@ static void charger_power_supply_work(struct work_struct *work)
 		return;
 	}
 
-	charge_status = !!power_supply_is_system_supplied();
+	charge_status = !!goodix_get_charging_status();
 	if (charge_status != core_data->charger_status) {
 		core_data->charger_status = charge_status;
 		hw_ops->charger_on(core_data, charge_status ? true : false);
@@ -2787,12 +2818,7 @@ static int goodix_ts_remove(struct platform_device *pdev)
 		goodix_ts_wq_exit(core_data);
 	}
 
-	if (core_data->init_stage >= CORE_INIT_STAGE2)
-		power_supply_unreg_notifier(&core_data->charger_notifier);
-	if (core_data->event_wq)
-		destroy_workqueue(core_data->event_wq);
-	if (core_data->gesture_wq)
-		destroy_workqueue(core_data->gesture_wq);
+	/* game_wq is created in probe, so it exists even if stage2 never ran */
 	if (core_data->game_wq)
 		destroy_workqueue(core_data->game_wq);
 	goodix_core_data = NULL;

@@ -1207,30 +1207,71 @@ static ssize_t aw210xx_setting_br_show(struct device *dev,
 	return sprintf(buf, "%d\n", aw210xx->setting_br);
 }
 
+/*
+ * Parse a whitespace separated list of brightness values.
+ * Every value must be a decimal number in [0, AW210XX_BR_MAX]. Parsing
+ * stops with -EINVAL before @out can overflow.
+ */
+#define AW210XX_BR_MAX			4095
+static int aw210xx_parse_br_vals(const char *buf, size_t len,
+		unsigned int *out, unsigned int max_vals, unsigned int *num)
+{
+	char *input, *p, *token;
+	unsigned int n = 0;
+	int val;
+
+	input = kstrndup(buf, len, GFP_KERNEL);
+	if (!input)
+		return -ENOMEM;
+
+	p = input;
+	while ((token = strsep(&p, " \t\n\r")) != NULL) {
+		if (!*token)
+			continue;
+		if (n >= max_vals || kstrtoint(token, 10, &val) ||
+		    val < 0 || val > AW210XX_BR_MAX) {
+			kfree(input);
+			return -EINVAL;
+		}
+		out[n++] = val;
+	}
+	kfree(input);
+
+	*num = n;
+	return 0;
+}
+
 static ssize_t aw210xx_single_led_br_store(struct device *dev,
 		struct device_attribute *attr,
 		const char *buf, size_t len)
 {
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
-	uint8_t led_num = 0;
-	uint16_t brightness = 0;
+	unsigned int val[2], num = 0, max_led;
+	int ret;
 
-	if (sscanf(buf, "%d %d", &led_num, & brightness) == 2) {
-		if (aw210xx->chipid == AW21018_CHIPID) {
-			if (led_num > AW21018_LED_NUM)
-				led_num = AW21018_LED_NUM;
-		} else if (aw210xx->chipid == AW21012_CHIPID) {
-			if (led_num > AW21012_LED_NUM)
-				led_num = AW21012_LED_NUM;
-		} else {
-			if (led_num > AW21009_LED_NUM)
-				led_num = AW21009_LED_NUM;
-		}
-		aw210xx_single_led_br_set(aw210xx, led_num, brightness);
-		/* update */
-		aw210xx_update(aw210xx);
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 2)
+		return -EINVAL;
+
+	if (aw210xx->chipid == AW21018_CHIPID)
+		max_led = AW21018_LED_NUM;
+	else if (aw210xx->chipid == AW21012_CHIPID)
+		max_led = AW21012_LED_NUM;
+	else
+		max_led = AW21009_LED_NUM;
+
+	/* LEDs are numbered from 1; 0 would hit the GCR register */
+	if (val[0] < 1 || val[0] > max_led)
+		return -EINVAL;
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_single_led_br_set(aw210xx, val[0], val[1]);
+	/* update */
+	aw210xx_update(aw210xx);
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1255,12 +1296,21 @@ static ssize_t aw210xx_rear_cam_led_br_store(struct device *dev,
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
 	uint8_t led_num = 7;
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_single_led_br_set(aw210xx, led_num, brightness);
-		aw210xx_update(aw210xx);
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_single_led_br_set(aw210xx, led_num, brightness);
+	aw210xx_update(aw210xx);
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1285,12 +1335,21 @@ static ssize_t aw210xx_front_cam_led_br_store(struct device *dev,
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
 	uint8_t led_num = 1;
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_single_led_br_set(aw210xx, led_num, brightness);
-		aw210xx_update(aw210xx);
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_single_led_br_set(aw210xx, led_num, brightness);
+	aw210xx_update(aw210xx);
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1310,13 +1369,22 @@ static ssize_t aw210xx_horse_race_leds_br_store(struct device *dev,
 {
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_horse_race_leds_br_set(aw210xx,0,brightness);
-		aw210xx_update(aw210xx);
-		aw210xx->horse_race_leds_br = brightness;
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_horse_race_leds_br_set(aw210xx,0,brightness);
+	aw210xx_update(aw210xx);
+	aw210xx->horse_race_leds_br = brightness;
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1336,13 +1404,22 @@ static ssize_t aw210xx_round_leds_br_store(struct device *dev,
 {
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_round_leds_br_set(aw210xx,brightness);
-		aw210xx_update(aw210xx);
-		aw210xx->round_leds_br = brightness;
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_round_leds_br_set(aw210xx,brightness);
+	aw210xx_update(aw210xx);
+	aw210xx->round_leds_br = brightness;
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1362,13 +1439,22 @@ static ssize_t aw210xx_vline_leds_br_store(struct device *dev,
 {
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_vline_leds_br_set(aw210xx,brightness);
-		aw210xx_update(aw210xx);
-		aw210xx->vline_leds_br = brightness;
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_vline_leds_br_set(aw210xx,brightness);
+	aw210xx_update(aw210xx);
+	aw210xx->vline_leds_br = brightness;
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1392,12 +1478,21 @@ static ssize_t aw210xx_dot_led_br_store(struct device *dev,
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
 	uint8_t led_num = 16;
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_single_led_br_set(aw210xx, led_num, brightness);
-		aw210xx_update(aw210xx);
-	}
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
+
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_single_led_br_set(aw210xx, led_num, brightness);
+	aw210xx_update(aw210xx);
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1417,14 +1512,23 @@ static ssize_t aw210xx_all_white_leds_br_store(struct device *dev,
 {
 	struct led_classdev *led_cdev = dev_get_drvdata(dev);
 	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
-	uint16_t brightness = 0;
+	unsigned int val[1], num = 0;
+	uint16_t brightness;
+	int ret;
 
-	if (sscanf(buf, "%d", & brightness) == 1) {
-		aw210xx_all_white_leds_br_set(aw210xx,brightness);
-		aw210xx_update(aw210xx);
+	ret = aw210xx_parse_br_vals(buf, len, val, ARRAY_SIZE(val), &num);
+	if (ret)
+		return ret;
+	if (num != 1)
+		return -EINVAL;
+	brightness = val[0];
 
-		aw210xx->all_white_leds_br = brightness;
-	}
+	mutex_lock(&aw210xx->led_mutex);
+	aw210xx_all_white_leds_br_set(aw210xx,brightness);
+	aw210xx_update(aw210xx);
+
+	aw210xx->all_white_leds_br = brightness;
+	mutex_unlock(&aw210xx->led_mutex);
 
 	return len;
 }
@@ -1710,77 +1814,79 @@ static ssize_t aw210xx_frame_leds_effect_store(struct device *dev,
 		struct device_attribute *attr,
 		const char *buf, size_t len)
 {
-    struct led_classdev *led_cdev = dev_get_drvdata(dev);
-    struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
-    unsigned int frame_brightness[15];
-    mutex_lock(&aw210xx->led_mutex);
+	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+	struct aw210xx *aw210xx = container_of(led_cdev, struct aw210xx, cdev);
+	unsigned int frame_brightness[15];
+	unsigned int frame_num = 0;
+	int ret;
 
-    if (sscanf(buf, "%d %d %d %d %d %d %d %d %d %d %d %d %d %d %d",
-            &frame_brightness[0], &frame_brightness[1], &frame_brightness[2], &frame_brightness[3], &frame_brightness[4],
-            &frame_brightness[5], &frame_brightness[6], &frame_brightness[7], &frame_brightness[8], &frame_brightness[9],
-            &frame_brightness[10], &frame_brightness[11], &frame_brightness[12], &frame_brightness[13], &frame_brightness[14]) == 15) {
-        aw210xx_single_led_br_set(aw210xx, 7, frame_brightness[0] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 1, frame_brightness[1] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 2, frame_brightness[2] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 3, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 4, frame_brightness[4] * aw210xx->setting_br /  4095);
-        aw210xx_single_led_br_set(aw210xx, 5, frame_brightness[5] * aw210xx->setting_br /  4095);
-        aw210xx_single_led_br_set(aw210xx, 16, frame_brightness[6] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[7] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[8] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[9] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[10] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[11] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[12] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[13] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[14] * aw210xx->setting_br / 4095);
-        aw210xx_update(aw210xx);
-    } else if (sscanf(buf, "%d %d %d %d %d %d %d %d %d",
-            &frame_brightness[0], &frame_brightness[1], &frame_brightness[2], &frame_brightness[3], &frame_brightness[4],
-            &frame_brightness[5], &frame_brightness[6], &frame_brightness[7], &frame_brightness[8]) == 9) {
-        aw210xx_single_led_br_set(aw210xx, 16, frame_brightness[0] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[0] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[1] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[2] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[4] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[5] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[6] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[7] * aw210xx->setting_br / 4095);
-        aw210xx_update(aw210xx);
-    } else if (sscanf(buf, "%d %d %d %d %d %d %d %d",
-            &frame_brightness[0], &frame_brightness[1], &frame_brightness[2], &frame_brightness[3], &frame_brightness[4],
-            &frame_brightness[5], &frame_brightness[6], &frame_brightness[7]) == 8) {
-        aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[0] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[1] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[2] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[4] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[5] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[6] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[7] * aw210xx->setting_br / 4095);
-        aw210xx_update(aw210xx);
-    } else if (sscanf(buf, "%d %d %d %d %d",
-            &frame_brightness[0], &frame_brightness[1], &frame_brightness[2], &frame_brightness[3], &frame_brightness[4]) == 5) {
-        aw210xx_single_led_br_set(aw210xx, 7, frame_brightness[0] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 1, frame_brightness[1] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 2, frame_brightness[2] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 3, frame_brightness[2] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 4, frame_brightness[2] * aw210xx->setting_br /  4095);
-        aw210xx_single_led_br_set(aw210xx, 5, frame_brightness[2] * aw210xx->setting_br /  4095);
-        aw210xx_single_led_br_set(aw210xx, 16, frame_brightness[4] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[3] * aw210xx->setting_br / 4095);
-        aw210xx_update(aw210xx);
-    }
-    mutex_unlock(&aw210xx->led_mutex);
-    return len;
+	/* Reject bad values and unsupported lengths before touching hardware */
+	ret = aw210xx_parse_br_vals(buf, len, frame_brightness,
+			ARRAY_SIZE(frame_brightness), &frame_num);
+	if (ret)
+		return ret;
+	if (frame_num != 5 && frame_num != 8 && frame_num != 9 &&
+	    frame_num != 15)
+		return -EINVAL;
+
+	mutex_lock(&aw210xx->led_mutex);
+
+	if (frame_num == 15) {
+		aw210xx_single_led_br_set(aw210xx, 7, frame_brightness[0] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 1, frame_brightness[1] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 2, frame_brightness[2] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 3, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 4, frame_brightness[4] * aw210xx->setting_br /  4095);
+		aw210xx_single_led_br_set(aw210xx, 5, frame_brightness[5] * aw210xx->setting_br /  4095);
+		aw210xx_single_led_br_set(aw210xx, 16, frame_brightness[6] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[7] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[8] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[9] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[10] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[11] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[12] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[13] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[14] * aw210xx->setting_br / 4095);
+	} else if (frame_num == 9) {
+		aw210xx_single_led_br_set(aw210xx, 16, frame_brightness[0] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[0] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[1] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[2] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[4] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[5] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[6] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[7] * aw210xx->setting_br / 4095);
+	} else if (frame_num == 8) {
+		aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[0] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[1] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[2] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[4] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[5] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[6] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[7] * aw210xx->setting_br / 4095);
+	} else {
+		aw210xx_single_led_br_set(aw210xx, 7, frame_brightness[0] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 1, frame_brightness[1] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 2, frame_brightness[2] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 3, frame_brightness[2] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 4, frame_brightness[2] * aw210xx->setting_br /  4095);
+		aw210xx_single_led_br_set(aw210xx, 5, frame_brightness[2] * aw210xx->setting_br /  4095);
+		aw210xx_single_led_br_set(aw210xx, 16, frame_brightness[4] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 13, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 11, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 9, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 12, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 10, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 14, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 15, frame_brightness[3] * aw210xx->setting_br / 4095);
+		aw210xx_single_led_br_set(aw210xx, 8, frame_brightness[3] * aw210xx->setting_br / 4095);
+	}
+	aw210xx_update(aw210xx);
+
+	mutex_unlock(&aw210xx->led_mutex);
+	return len;
 }
 
 static ssize_t aw210xx_video_leds_effect_store(struct device *dev,

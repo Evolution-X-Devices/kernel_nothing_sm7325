@@ -34,6 +34,7 @@ struct goodix_ts_core *goodix_core_data;
 extern struct device *global_spi_parent_device;
 
 static int goodix_send_ic_config(struct goodix_ts_core *cd, int type);
+static void goodix_set_gesture_work(struct work_struct *work);
 
 /* show driver infomation */
 static ssize_t driver_info_show(struct device *dev,
@@ -656,25 +657,6 @@ static void goodix_ts_sysfs_exit(struct goodix_ts_core *cd)
 {
 	goodix_ts_replay_exit(cd);
 	sysfs_remove_group(&cd->pdev->dev.kobj, &sysfs_group);
-}
-
-static void goodix_ts_wq_exit(struct goodix_ts_core *core_data)
-{
-	/* stop the notifier first so it cannot queue onto a dead workqueue */
-	power_supply_unreg_notifier(&core_data->charger_notifier);
-
-	if (core_data->gesture_wq) {
-		destroy_workqueue(core_data->gesture_wq);
-		core_data->gesture_wq = NULL;
-	}
-	if (core_data->event_wq) {
-		destroy_workqueue(core_data->event_wq);
-		core_data->event_wq = NULL;
-	}
-	if (core_data->game_wq) {
-		destroy_workqueue(core_data->game_wq);
-		core_data->game_wq = NULL;
-	}
 }
 
 #if 0
@@ -2702,14 +2684,8 @@ static int goodix_ts_remove(struct platform_device *pdev)
 #endif
 
 		goodix_fw_update_uninit(core_data);
-		goodix_ts_wq_exit(core_data);
 	}
 
-	/* game_wq is created in probe, so it exists even if stage2 never ran */
-	if (core_data->game_wq) {
-		destroy_workqueue(core_data->game_wq);
-		core_data->game_wq = NULL;
-	}
 	goodix_core_data = NULL;
 	goodix_tools_exit(core_data);
 	goodix_ts_power_off(core_data);

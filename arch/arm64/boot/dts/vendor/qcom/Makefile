@@ -4,9 +4,9 @@ ifneq ($(CONFIG_BUILD_ARM64_DT_OVERLAY),y)
 $(error Nothing DT w/o overlay is undefined!!!)
 endif
 
-dtbo-$(CONFIG_NOTHING_SPACEWAR) += nothing-spacewar-sm7325-overlay.dtbo
+dtbo-$(CONFIG_NOTHING_SPACEWAR) += spacewar-sm7325-overlay.dtbo
 
-nothing-spacewar-sm7325-overlay.dtbo-base := yupik.dtb
+spacewar-sm7325-overlay.dtbo-base := yupik.dtb
 
 else
 

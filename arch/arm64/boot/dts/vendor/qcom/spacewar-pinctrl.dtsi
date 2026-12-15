@@ -1,0 +1,19 @@
+&tlmm {
+	qcom,gpios-reserved = <32 33>;
+
+	aw210xx_led_pins {
+		led_gpio_en: led_gpio_en {
+			mux {
+				pins = "gpio18";
+				function = "gpio";
+			};
+
+			config {
+				pins = "gpio18";
+				drive-strength = <2>;
+				output-high;
+				bias-pull-up;
+			};
+		};
+	};
+};

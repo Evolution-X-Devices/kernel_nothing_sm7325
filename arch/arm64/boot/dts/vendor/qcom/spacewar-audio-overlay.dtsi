@@ -1,69 +1,68 @@
-// nothing-spacewar-audio-overlay.dtsi
-// Nothing Phone (1) "spacewar" audio — SM7325 (Yupik)
-// Speakers: NXP tfa98xx stereo pair on i2c-1 (qupv3_se2_i2c, 0x988000)
-// Haptics:  pm8350b HV haptics + swr-haptics (audio-coupled)
+#include "yupik-audio-overlay.dtsi"
 
-/* ---- disable unused codecs/macros ---- */
-&wsa883x_0221 { status = "disabled"; };
+&wsa883x_0221 {
+	status = "disabled";
+};
 
 &wsa883x_0222 {
 	qcom,spkr-sd-n-node = <&wsa_spkr_en1>;
 	status = "disabled";
 };
 
-&wsa_macro { status = "disabled"; };
-
-&wcd937x_codec { status = "disabled"; };
-&wcd937x_rx_slave { status = "disabled"; };
-&wcd937x_tx_slave { status = "disabled"; };
-
-/* ---- enable what we actually have ---- */
-&wcd938x_codec { status = "okay"; };
-&wcd938x_rx_slave { status = "okay"; };
-&wcd938x_tx_slave { status = "okay"; };
-
 &swr_haptics {
 	status = "okay";
 	swr-slave-supply = <&hap_swr_slave_reg>;
 };
 
-&bolero { qcom,num-macros = <3>; };
-
-/* ---- tfa98xx smart amps: speakers are on PRIMARY MI2S RX ----
- * CPU dai "msm-dai-q6-mi2s.0" (see techpack/audio/asoc/msm_dailink.h: pri_mi2s_rx)
- * Addresses/channels verified against live device (i2c-1 = 0x988000).
- */
-&qupv3_se2_i2c {
-	status = "okay";
-
-	tfa98xx_34: tfa98xx@34 {
-		compatible = "tfa,tfa98xx";
-		reg = <0x34>;
-		reset-gpio = <&tlmm 101 0>;
-		status = "okay";
-	};
-
-	tfa98xx_35: tfa98xx@35 {
-		compatible = "tfa,tfa98xx";
-		reg = <0x35>;
-		status = "okay";
-	};
+&swr2 {
+	qcom,swr-phy-dev-addr = <0x0D 0x01170223>,
+				<0x08 0x58350223>,
+				<0x08 0x58350222>,
+				<0x08 0x58350221>,
+				<0x08 0x58350220>;
 };
 
-/*     sound card     */
+&wcd938x_rx_slave {
+	status = "okay";
+};
+
+&wcd938x_tx_slave {
+	status = "okay";
+};
+
+&wcd938x_codec {
+	status = "okay";
+};
+
+&wcd937x_codec {
+	status = "disabled";
+};
+
+&wcd937x_rx_slave {
+	status = "disabled";
+};
+
+&wcd937x_tx_slave {
+	status = "disabled";
+};
+
+&bolero {
+	qcom,num-macros = <3>;
+};
+
+&wsa_macro {
+	status = "disabled";
+};
+
 &yupik_snd {
 	qcom,model = "lahaina-yupikqrd-snd-card";
-
-	/* ensure the MI2S backend links exist even with a custom dtbo */
-	qcom,mi2s-audio-intf = <1>;
-
 	qcom,audio-routing =
 		"AMIC1", "Analog Mic1",
 		"Analog Mic1", "MIC BIAS1",
 		"AMIC2", "Analog Mic2",
 		"Analog Mic2", "MIC BIAS2",
 		"AMIC3", "Analog Mic3",
-		"Analog Mic3", "MIC BIAS1",
+		"Analog Mic3", "MIC BIAS3",
 		"AMIC4", "Analog Mic4",
 		"Analog Mic4", "MIC BIAS1",
 		"AMIC5", "Analog Mic5",
@@ -106,32 +105,19 @@
 		"VA DMIC3", "VA MIC BIAS1",
 		"VA DMIC4", "VA MIC BIAS3",
 		"VA DMIC5", "VA MIC BIAS4";
+	qcom,swr-dmic-max-devs = <0>;
 
 	qcom,msm-mbhc-usbc-audio-supported = <1>;
 	qcom,msm-mbhc-hphl-swh = <0>;
 	qcom,msm-mbhc-gnd-swh = <0>;
 
-	/* PRI_MI2S_RX binds "tfa98xx.1-0034/35" by name (msm_dailink.h). */
-	asoc-codec = <&stub_codec>, <&bolero>,
+	asoc-codec  = <&stub_codec>, <&bolero>,
 		      <&wcd938x_codec>, <&swr_haptics>,
 		      <&ext_disp_audio_codec>;
 	asoc-codec-names = "msm-stub-codec.1", "bolero_codec",
 			   "wcd938x_codec", "swr-haptics",
 			   "msm-ext-disp-audio-codec-rx";
 	qcom,wsa-max-devs = <0>;
-	qcom,swr-dmic-max-devs = <0>;
-};
-
-/* pri-TDM pinctrl kept for the aux/TDM path */
-&q6core {
-	cdc_pri_tdm_gpios: pri_tdm_pinctrl {
-		compatible = "qcom,msm-cdc-pinctrl";
-		pinctrl-names = "aud_active", "aud_sleep";
-		pinctrl-0 = <&pri_tdm_clk_active &pri_tdm_sync_active
-			&pri_tdm_din_active &pri_tdm_dout_active>;
-		pinctrl-1 = <&pri_tdm_clk_sleep &pri_tdm_sync_sleep
-			&pri_tdm_din_sleep &pri_tdm_dout_sleep>;
-		qcom,lpi-gpios;
-		#gpio-cells = <0>;
-	};
+	qcom,msm_audio_ssr_devs = <&audio_apr>, <&q6core>, <&lpi_tlmm>,
+				  <&bolero>;
 };

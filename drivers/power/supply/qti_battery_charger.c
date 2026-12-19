@@ -14,6 +14,8 @@
 #include <linux/of.h>
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/reboot.h>
 #include <linux/rpmsg.h>
 #include <linux/mutex.h>
@@ -49,6 +51,10 @@
 #define BC_SHUTDOWN_NOTIFY		0x47
 #define BC_GENERIC_NOTIFY		0x80
 
+#define OEM_GET_LOG_BUFFER		0x0050
+#define OEM_GET_REGISTER_BUFFER		0x0051
+#define OEM_CHARGE_ABNORMAL		0x0052
+
 /* Generic definitions */
 #define MAX_STR_LEN			128
 #define BC_WAIT_TIME_MS			1000
@@ -61,6 +67,34 @@
 #define CONFIG_STWLC38_FW
 #define DIVIDE_1000_TIMES		1000
 #define DIVIDE_1000000_TIMES		1000000
+
+#define NT_LOG_BUFFER_SIZE_MAX		128
+#define NT_REGISTER_BUFFER_SIZE_MAX	612
+#define NT_PROC_DIR_NAME		"charger"
+
+enum nt_charge_abnormal_type {
+	NT_NOTIFY_NORMAL			= 0,
+	NT_NOTIFY_USB_TEMP_ABNORMAL		= 1 << 0,
+	NT_NOTIFY_CHARGER_OVER_VOL		= 1 << 1,
+	NT_NOTIFY_CHARGER_LOW_VOL		= 1 << 2,
+	NT_NOTIFY_BAT_OVER_TEMP			= 1 << 3,
+	NT_NOTIFY_BAT_LOW_TEMP			= 1 << 4,
+	NT_NOTIFY_BAT_NOT_CONNECT		= 1 << 5,
+	NT_NOTIFY_BAT_OVER_VOL			= 1 << 6,
+	NT_NOTIFY_BAT_FULL			= 1 << 7,
+	NT_NOTIFY_CHGING_CURRENT		= 1 << 8,
+	NT_NOTIFY_CHGING_OVERTIME		= 1 << 9,
+	NT_NOTIFY_BAT_FULL_PRE_HIGH_TEMP	= 1 << 10,
+	NT_NOTIFY_BAT_FULL_PRE_LOW_TEMP		= 1 << 11,
+	NT_NOTIFY_BAT_FULL_THIRD_BATTERY	= 1 << 12,
+	NT_NOTIFY_CHARGE_PUMP_ERR		= 1 << 13,
+	NT_NOTIFY_WLS_TX_FOD_ERR_CODE2		= 1 << 14,
+	NT_NOTIFY_BAT_SOC_ZERO_ERR		= 1 << 15,
+	NT_NOTIFY_SHORT_C_BAT_DYNAMIC_ERR_CODE4	= 1 << 16,
+	NT_NOTIFY_SHORT_C_BAT_DYNAMIC_ERR_CODE5	= 1 << 17,
+	NT_NOTIFY_CHARGER_TERMINAL		= 1 << 18,
+	NT_NOTIFY_GAUGE_I2C_ERR			= 1 << 19,
+};
 
 enum usb_connector_type {
 	USB_CONNECTOR_TYPE_TYPEC,
@@ -169,6 +203,11 @@ struct battery_charger_set_notify_msg {
 struct battery_charger_notify_msg {
 	struct pmic_glink_hdr	hdr;
 	u32			notification;
+};
+
+struct battman_abnormal_resp {
+	struct pmic_glink_hdr	hdr;
+	int			value;
 };
 
 struct battery_charger_req_msg {
@@ -292,6 +331,11 @@ struct battery_chg_dev {
 	struct wakeup_source		*chg_wake;
 	bool				input_present;
 	int				pre_capacity;
+	bool				error_prop;
+	/* Nothing OS charger extensions */
+	struct work_struct		nt_update_event;
+	struct proc_dir_entry		*nt_proc_dir;
+	int				nt_abnormal_status_val;
 };
 
 static const int battery_prop_map[BATT_PROP_MAX] = {
@@ -402,6 +446,7 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 
 	mutex_lock(&bcdev->rw_lock);
 	reinit_completion(&bcdev->ack);
+	bcdev->error_prop = false;
 	rc = pmic_glink_write(bcdev->client, data, len);
 	if (!rc) {
 		rc = wait_for_completion_timeout(&bcdev->ack,
@@ -413,6 +458,11 @@ static int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 		}
 
 		rc = 0;
+
+		if (bcdev->error_prop) {
+			bcdev->error_prop = false;
+			rc = -ENODATA;
+		}
 	}
 	mutex_unlock(&bcdev->rw_lock);
 
@@ -578,8 +628,8 @@ int qti_battery_charger_get_prop(const char *name,
 }
 EXPORT_SYMBOL(qti_battery_charger_get_prop);
 
-static bool validate_message(struct battery_charger_resp_msg *resp_msg,
-				size_t len)
+static bool validate_message(struct battery_chg_dev *bcdev,
+			struct battery_charger_resp_msg *resp_msg, size_t len)
 {
 	if (len != sizeof(*resp_msg)) {
 		pr_err("Incorrect response length %zu for opcode %#x\n", len,
@@ -588,9 +638,10 @@ static bool validate_message(struct battery_charger_resp_msg *resp_msg,
 	}
 
 	if (resp_msg->ret_code) {
-		pr_err("Error in response for opcode %#x prop_id %u, rc=%d\n",
+		pr_err_ratelimited("Error in response for opcode %#x prop_id %u, rc=%d\n",
 			resp_msg->hdr.opcode, resp_msg->property_id,
 			(int)resp_msg->ret_code);
+		bcdev->error_prop = true;
 		return false;
 	}
 
@@ -609,6 +660,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	struct wireless_fw_get_version_resp *fw_ver_msg;
 	struct psy_state *pst;
 	bool ack_set = false;
+	int nt_abn;
 
 	switch (resp_msg->hdr.opcode) {
 	case BC_BATTERY_STATUS_GET:
@@ -624,7 +676,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		}
 
 		/* Other response should be of same type as they've u32 value */
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(bcdev, resp_msg, len) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
@@ -633,7 +685,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	case BC_USB_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_USB];
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(bcdev, resp_msg, len) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
@@ -642,7 +694,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		break;
 	case BC_WLS_STATUS_GET:
 		pst = &bcdev->psy_list[PSY_TYPE_WLS];
-		if (validate_message(resp_msg, len) &&
+		if (validate_message(bcdev, resp_msg, len) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
 			ack_set = true;
@@ -652,7 +704,7 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 	case BC_BATTERY_STATUS_SET:
 	case BC_USB_STATUS_SET:
 	case BC_WLS_STATUS_SET:
-		if (validate_message(data, len))
+		if (validate_message(bcdev, data, len))
 			ack_set = true;
 
 		break;
@@ -707,12 +759,35 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 				len);
 		}
 		break;
+	case OEM_GET_LOG_BUFFER:
+	case OEM_GET_REGISTER_BUFFER:
+		if (len > sizeof(struct pmic_glink_hdr))
+			pr_info("adsp_to_kernel_log: %.*s\n",
+				(int)min_t(size_t,
+					len - sizeof(struct pmic_glink_hdr),
+					resp_msg->hdr.opcode == OEM_GET_LOG_BUFFER ?
+					NT_LOG_BUFFER_SIZE_MAX :
+					NT_REGISTER_BUFFER_SIZE_MAX),
+				(char *)data + sizeof(struct pmic_glink_hdr));
+		break;
+	case OEM_CHARGE_ABNORMAL:
+		if (len != sizeof(struct battman_abnormal_resp)) {
+			pr_err("Incorrect response length %zu for charge_abnormal\n",
+				len);
+			break;
+		}
+		nt_abn = ((struct battman_abnormal_resp *)data)->value;
+		if (nt_abn != READ_ONCE(bcdev->nt_abnormal_status_val)) {
+			WRITE_ONCE(bcdev->nt_abnormal_status_val, nt_abn);
+			schedule_work(&bcdev->nt_update_event);
+		}
+		break;
 	default:
 		pr_err("Unknown opcode: %u\n", resp_msg->hdr.opcode);
 		break;
 	}
 
-	if (ack_set)
+	if (ack_set || bcdev->error_prop)
 		complete(&bcdev->ack);
 }
 
@@ -901,6 +976,20 @@ out:
 			   round_jiffies_relative(NT_UPDATE_STATUS_SECS * HZ));
 }
 
+static void nt_update_event_work(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(work,
+			struct battery_chg_dev, nt_update_event);
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+
+	pr_info("nt_abnormal_status_val: %#x\n",
+		READ_ONCE(bcdev->nt_abnormal_status_val));
+	if (pst->psy) {
+		power_supply_changed(pst->psy);
+		pm_wakeup_dev_event(bcdev->dev, 500, true);
+	}
+}
+
 static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
@@ -954,7 +1043,7 @@ static int battery_chg_callback(void *priv, void *data, size_t len)
 
 	if (!bcdev->initialized) {
 		pr_debug("Driver initialization failed: Dropping glink callback message: state %d\n",
-			 bcdev->state);
+			 atomic_read(&bcdev->state));
 		return 0;
 	}
 
@@ -1105,6 +1194,14 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		return rc;
 
 	pval->intval = pst->prop[prop_id];
+
+	if (prop == POWER_SUPPLY_PROP_ONLINE && pval->intval) {
+		int vbus_rc = read_property_id(bcdev, pst, USB_VOLT_NOW);
+
+		if (!vbus_rc && pst->prop[USB_VOLT_NOW] < PLUGIN_VOLTAGE)
+			pval->intval = 0;
+	}
+
 	if (prop == POWER_SUPPLY_PROP_TEMP)
 		pval->intval = DIV_ROUND_CLOSEST((int)pval->intval, 10);
 
@@ -2349,6 +2446,319 @@ static ssize_t charging_enabled_show(struct class *c,
 }
 static CLASS_ATTR_RW(charging_enabled);
 
+static int nt_charging_en_get(struct battery_chg_dev *bcdev, int *val)
+{
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+	bool usb_en;
+	int rc;
+
+	rc = read_property_id(bcdev, usb, USB_CHARGE_ENABLE);
+	if (rc < 0)
+		return rc;
+	usb_en = !!usb->prop[USB_CHARGE_ENABLE];
+
+#ifdef CONFIG_STWLC38_FW
+	if (!bcdev->wls_not_supported) {
+		struct psy_state *wls = &bcdev->psy_list[PSY_TYPE_WLS];
+
+		rc = read_property_id(bcdev, wls, WLS_ST38_EN);
+		if (rc < 0)
+			return rc;
+		if (usb_en != !!wls->prop[WLS_ST38_EN])
+			pr_warn("Inconsistent charging states: USB=%d, WLS=%d\n",
+				usb_en, !!wls->prop[WLS_ST38_EN]);
+	}
+#endif
+	*val = usb_en;
+
+	return 0;
+}
+
+static int nt_charging_en_set(struct battery_chg_dev *bcdev, bool en)
+{
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+	bool prev = !en;
+	int rc;
+
+	/* Remember the wired state so a failed wireless write can undo it */
+	if (!read_property_id(bcdev, usb, USB_CHARGE_ENABLE))
+		prev = !!usb->prop[USB_CHARGE_ENABLE];
+
+	rc = write_property_id(bcdev, usb, USB_CHARGE_ENABLE, en);
+	if (rc < 0) {
+		pr_err("Failed to %s USB charging, rc=%d\n",
+			en ? "enable" : "disable", rc);
+		return rc;
+	}
+
+#ifdef CONFIG_STWLC38_FW
+	if (!bcdev->wls_not_supported) {
+		rc = write_property_id(bcdev, &bcdev->psy_list[PSY_TYPE_WLS],
+					WLS_ST38_EN, en);
+		if (rc < 0) {
+			pr_err("Failed to %s wireless charging, rc=%d\n",
+				en ? "enable" : "disable", rc);
+			write_property_id(bcdev, usb, USB_CHARGE_ENABLE, prev);
+			return rc;
+		}
+	}
+#endif
+	pr_info("Charging %s for wired%s\n", en ? "enabled" : "disabled",
+		bcdev->wls_not_supported ? "" : " and wireless");
+
+	return 0;
+}
+
+static ssize_t charging_en_show(struct class *c, struct class_attribute *attr,
+				char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	int val, rc;
+
+	rc = nt_charging_en_get(bcdev, &val);
+	if (rc < 0)
+		return rc;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+}
+
+static ssize_t charging_en_store(struct class *c, struct class_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	bool val;
+	int rc;
+
+	if (kstrtobool(buf, &val))
+		return -EINVAL;
+
+	rc = nt_charging_en_set(bcdev, val);
+	if (rc < 0)
+		return rc;
+
+	return count;
+}
+static CLASS_ATTR_RW(charging_en);
+
+static ssize_t nt_abnormal_status_show(struct class *c,
+				struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			READ_ONCE(bcdev->nt_abnormal_status_val));
+}
+static CLASS_ATTR_RO(nt_abnormal_status);
+
+struct nt_proc_node {
+	const char	*name;
+	umode_t		mode;
+	enum psy_type	type;
+	u32		prop;
+	u32		div;
+	const char	*(*name_fn)(u32 val);
+	int		(*get)(struct battery_chg_dev *bcdev, int *val);
+	int		(*set)(struct battery_chg_dev *bcdev, u32 val);
+};
+
+struct nt_proc_ctx {
+	struct battery_chg_dev		*bcdev;
+	const struct nt_proc_node	*node;
+};
+
+static int nt_proc_charging_en_set(struct battery_chg_dev *bcdev, u32 val)
+{
+	if (val > 1)
+		return -EINVAL;
+
+	return nt_charging_en_set(bcdev, val);
+}
+
+static int nt_proc_ship_mode_get(struct battery_chg_dev *bcdev, int *val)
+{
+	*val = bcdev->ship_mode_en;
+
+	return 0;
+}
+
+static int nt_proc_ship_mode_set(struct battery_chg_dev *bcdev, u32 val)
+{
+	bcdev->ship_mode_en = !!val;
+
+	return 0;
+}
+
+static int nt_proc_abnormal_get(struct battery_chg_dev *bcdev, int *val)
+{
+	*val = READ_ONCE(bcdev->nt_abnormal_status_val);
+
+	return 0;
+}
+
+static int nt_proc_report_update_get(struct battery_chg_dev *bcdev, int *val)
+{
+	*val = 0;
+
+	return 0;
+}
+
+static int nt_proc_report_update_set(struct battery_chg_dev *bcdev, u32 val)
+{
+	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+
+	if (val && pst->psy)
+		power_supply_changed(pst->psy);
+
+	return 0;
+}
+
+static const struct nt_proc_node nt_proc_nodes[] = {
+	{ .name = "charging_en", .mode = 0664,
+	  .get = nt_charging_en_get, .set = nt_proc_charging_en_set },
+	{ .name = "usb_charger_en", .mode = 0664,
+	  .type = PSY_TYPE_USB, .prop = USB_CHARGE_ENABLE },
+	{ .name = "charge_pump_enable", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_CHARGE_PUMP_ENABLE },
+	{ .name = "typec_cc_orientation", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_CC_ORIENTATION },
+	{ .name = "usb_real_type", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_REAL_TYPE,
+	  .name_fn = get_usb_type_name },
+	{ .name = "usb_temp", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_TEMP },
+	{ .name = "ibus_now", .mode = 0444,		/* mA */
+	  .type = PSY_TYPE_USB, .prop = USB_CURR_NOW, .div = 1000 },
+	{ .name = "maxchargercurrent", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_CURR_MAX },
+	{ .name = "maxchargervoltage", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_VOLT_MAX },
+	{ .name = "charge_power", .mode = 0444,
+	  .type = PSY_TYPE_USB, .prop = USB_CHARGE_POWER },
+	{ .name = "battery_health", .mode = 0444,
+	  .type = PSY_TYPE_BATTERY, .prop = BATT_SOH },
+	{ .name = "real_soc", .mode = 0444,
+	  .type = PSY_TYPE_BATTERY, .prop = BATT_CAPACITY, .div = 100 },
+	{ .name = "nt_resistance", .mode = 0444,
+	  .type = PSY_TYPE_BATTERY, .prop = BATT_RESISTANCE },
+	{ .name = "nt_qmax", .mode = 0444,
+	  .type = PSY_TYPE_BATTERY, .prop = BATT_CHG_FULL_DESIGN },
+	{ .name = "nt_quse", .mode = 0444,
+	  .type = PSY_TYPE_BATTERY, .prop = BATT_CHG_FULL },
+	{ .name = "ship_mode", .mode = 0664,
+	  .get = nt_proc_ship_mode_get, .set = nt_proc_ship_mode_set },
+	{ .name = "nt_abnormal_status", .mode = 0444,
+	  .get = nt_proc_abnormal_get },
+	{ .name = "report_update", .mode = 0664,
+	  .get = nt_proc_report_update_get, .set = nt_proc_report_update_set },
+};
+
+static int nt_proc_show(struct seq_file *m, void *v)
+{
+	struct nt_proc_ctx *ctx = m->private;
+	const struct nt_proc_node *n = ctx->node;
+	struct battery_chg_dev *bcdev = ctx->bcdev;
+	struct psy_state *pst = &bcdev->psy_list[n->type];
+	int val, rc;
+
+	if (n->get) {
+		rc = n->get(bcdev, &val);
+		if (rc < 0)
+			return rc;
+	} else {
+		rc = read_property_id(bcdev, pst, n->prop);
+		if (rc < 0)
+			return rc;
+		val = (int)pst->prop[n->prop];
+		if (n->div > 1)
+			val = DIV_ROUND_CLOSEST(val, (int)n->div);
+	}
+
+	if (n->name_fn)
+		seq_printf(m, "%s\n", n->name_fn(val));
+	else
+		seq_printf(m, "%d\n", val);
+
+	return 0;
+}
+
+static int nt_proc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, nt_proc_show, PDE_DATA(inode));
+}
+
+static ssize_t nt_proc_write(struct file *file, const char __user *buf,
+				size_t count, loff_t *ppos)
+{
+	struct nt_proc_ctx *ctx = PDE_DATA(file_inode(file));
+	const struct nt_proc_node *n = ctx->node;
+	u32 val;
+	int rc;
+
+	rc = kstrtou32_from_user(buf, count, 0, &val);
+	if (rc)
+		return rc;
+
+	if (n->set)
+		rc = n->set(ctx->bcdev, val);
+	else
+		rc = write_property_id(ctx->bcdev,
+				&ctx->bcdev->psy_list[n->type], n->prop, val);
+	if (rc < 0)
+		return rc;
+
+	return count;
+}
+
+static const struct proc_ops nt_proc_ro_ops = {
+	.proc_open	= nt_proc_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+};
+
+static const struct proc_ops nt_proc_rw_ops = {
+	.proc_open	= nt_proc_open,
+	.proc_read	= seq_read,
+	.proc_lseek	= seq_lseek,
+	.proc_release	= single_release,
+	.proc_write	= nt_proc_write,
+};
+
+static void nt_proc_init(struct battery_chg_dev *bcdev)
+{
+	struct nt_proc_ctx *ctx;
+	int i;
+
+	bcdev->nt_proc_dir = proc_mkdir(NT_PROC_DIR_NAME, NULL);
+	if (!bcdev->nt_proc_dir) {
+		pr_err("Failed to create /proc/%s\n", NT_PROC_DIR_NAME);
+		return;
+	}
+
+	ctx = devm_kcalloc(bcdev->dev, ARRAY_SIZE(nt_proc_nodes),
+			   sizeof(*ctx), GFP_KERNEL);
+	if (!ctx) {
+		proc_remove(bcdev->nt_proc_dir);
+		bcdev->nt_proc_dir = NULL;
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(nt_proc_nodes); i++) {
+		const struct nt_proc_node *n = &nt_proc_nodes[i];
+
+		ctx[i].bcdev = bcdev;
+		ctx[i].node = n;
+		if (!proc_create_data(n->name, n->mode, bcdev->nt_proc_dir,
+				(n->mode & 0222) ? &nt_proc_rw_ops :
+						   &nt_proc_ro_ops, &ctx[i]))
+			pr_err("Failed to create /proc/%s/%s\n",
+				NT_PROC_DIR_NAME, n->name);
+	}
+}
+
 static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
 	&class_attr_resistance.attr,
@@ -2381,6 +2791,8 @@ static struct attribute *battery_class_attrs[] = {
 #endif
 
 	&class_attr_charging_enabled.attr,
+	&class_attr_charging_en.attr,
+	&class_attr_nt_abnormal_status.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class);
@@ -2402,6 +2814,8 @@ static struct attribute *battery_class_no_wls_attrs[] = {
 	&class_attr_charge_pump_enable.attr,
 	&class_attr_typec_cc_orientation.attr,
 	&class_attr_charging_enabled.attr,
+	&class_attr_charging_en.attr,
+	&class_attr_nt_abnormal_status.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(battery_class_no_wls);
@@ -2668,6 +3082,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
 	INIT_DELAYED_WORK(&bcdev->nt_update_status_work,
 			  nt_update_status_function_work);
+	INIT_WORK(&bcdev->nt_update_event, nt_update_event_work);
 	bcdev->dev = dev;
 
 #ifdef CONFIG_DRM_PANEL
@@ -2742,6 +3157,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	}
 
 	battery_chg_add_debugfs(bcdev);
+	nt_proc_init(bcdev);
 	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
 	device_init_wakeup(bcdev->dev, true);
@@ -2768,6 +3184,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	return 0;
 error:
+	proc_remove(bcdev->nt_proc_dir);
 	cancel_delayed_work_sync(&bcdev->nt_update_status_work);
 	if (bcdev->chg_wake)
 		wakeup_source_unregister(bcdev->chg_wake);
@@ -2775,6 +3192,7 @@ error:
 	bcdev->initialized = false;
 	complete(&bcdev->ack);
 	pmic_glink_unregister_client(bcdev->client);
+	cancel_work_sync(&bcdev->nt_update_event);
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 #ifdef CONFIG_DRM_PANEL
 	if (active_panel)
@@ -2788,6 +3206,8 @@ static int battery_chg_remove(struct platform_device *pdev)
 {
 	struct battery_chg_dev *bcdev = platform_get_drvdata(pdev);
 	int rc;
+
+	proc_remove(bcdev->nt_proc_dir);
 #ifdef CONFIG_DRM_PANEL
 	if (active_panel)
 		drm_panel_notifier_unregister(active_panel, &bcdev->drm_notifier);
@@ -2804,6 +3224,7 @@ static int battery_chg_remove(struct platform_device *pdev)
 	unregister_reboot_notifier(&bcdev->reboot_notifier);
 	qti_typec_class_deinit(bcdev->typec_class);
 	rc = pmic_glink_unregister_client(bcdev->client);
+	cancel_work_sync(&bcdev->nt_update_event);
 	if (rc < 0) {
 		pr_err("Error unregistering from pmic_glink, rc=%d\n", rc);
 		return rc;
